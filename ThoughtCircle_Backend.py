@@ -108,9 +108,14 @@ def _clean(value: Any, column: str = "") -> str:
     return text
 
 
-class SupabaseCompat:
-    def __init__(self, url: str, key: str) -> None:
-        self.client = httpx.Client(
+_SHARED_CLIENTS: dict[str, "httpx.Client"] = {}
+
+
+def _get_shared_client(url: str, key: str) -> "httpx.Client":
+    cache_key = url.rstrip("/") + "|" + key
+    client = _SHARED_CLIENTS.get(cache_key)
+    if client is None:
+        client = httpx.Client(
             base_url=url.rstrip("/") + "/rest/v1",
             headers={
                 "apikey": key,
@@ -118,7 +123,15 @@ class SupabaseCompat:
                 "Accept": "application/json",
             },
             timeout=20,
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         )
+        _SHARED_CLIENTS[cache_key] = client
+    return client
+
+
+class SupabaseCompat:
+    def __init__(self, url: str, key: str) -> None:
+        self.client = _get_shared_client(url, key)
 
     def commit(self) -> None:
         pass
@@ -127,7 +140,8 @@ class SupabaseCompat:
         pass
 
     def close(self) -> None:
-        self.client.close()
+        # Shared, pooled client is reused across requests; do not close it here.
+        pass
 
     def executescript(self, _sql: str) -> None:
         # Schema is created by running database/schema.sql in Supabase SQL Editor.
@@ -269,9 +283,14 @@ class SupabaseCompat:
             viewer = CURRENT_VIEWER
             ids = [r["id"] for r in rows]
             in_ids = f"in.({','.join(map(str, ids))})"
-            following = {f["followed_id"] for f in self._get("follows", {"follower_id": f"eq.{viewer}", "followed_id": in_ids, "select": "followed_id"})}
-            blocked = {b["blocked_id"] for b in self._get("blocks", {"blocker_id": f"eq.{viewer}", "blocked_id": in_ids, "select": "blocked_id"})}
-            muted = {m["muted_id"] for m in self._get("mutes", {"muter_id": f"eq.{viewer}", "muted_id": in_ids, "select": "muted_id"})}
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_following = pool.submit(self._get, "follows", {"follower_id": f"eq.{viewer}", "followed_id": in_ids, "select": "followed_id"})
+                f_blocked = pool.submit(self._get, "blocks", {"blocker_id": f"eq.{viewer}", "blocked_id": in_ids, "select": "blocked_id"})
+                f_muted = pool.submit(self._get, "mutes", {"muter_id": f"eq.{viewer}", "muted_id": in_ids, "select": "muted_id"})
+                following = {f["followed_id"] for f in (f_following.result() or [])}
+                blocked = {b["blocked_id"] for b in (f_blocked.result() or [])}
+                muted = {m["muted_id"] for m in (f_muted.result() or [])}
             for row in rows:
                 row.update({"following": row["id"] in following, "blocked": row["id"] in blocked, "muted": row["id"] in muted})
 
@@ -310,10 +329,15 @@ class SupabaseCompat:
         post_ids = [r["id"] for r in rows]
         author_ids = sorted({r["author_id"] for r in rows})
         viewer = CURRENT_VIEWER
-        users = self._get("users", {"id": f"in.({','.join(map(str, author_ids))})", "select": "id,username,display_name,avatar_id,avatar_settings"}) if author_ids else []
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_users = pool.submit(self._get, "users", {"id": f"in.({','.join(map(str, author_ids))})", "select": "id,username,display_name,avatar_id,avatar_settings"}) if author_ids else None
+            f_reactions = pool.submit(self._get, "reactions", {"post_id": f"in.({','.join(map(str, post_ids))})", "select": "post_id"}) if post_ids else None
+            f_comments = pool.submit(self._get, "comments", {"post_id": f"in.({','.join(map(str, post_ids))})", "status": "eq.published", "select": "post_id"}) if post_ids else None
+            users = f_users.result() if f_users is not None else []
+            reactions = f_reactions.result() if f_reactions is not None else []
+            comments = f_comments.result() if f_comments is not None else []
         by_author = {u["id"]: u for u in users}
-        reactions = self._get("reactions", {"post_id": f"in.({','.join(map(str, post_ids))})", "select": "post_id"}) if post_ids else []
-        comments = self._get("comments", {"post_id": f"in.({','.join(map(str, post_ids))})", "status": "eq.published", "select": "post_id"}) if post_ids else []
         reaction_counts = {pid: 0 for pid in post_ids}
         comment_counts = {pid: 0 for pid in post_ids}
         for r in reactions:
@@ -323,10 +347,14 @@ class SupabaseCompat:
         saved_ids = set()
         blocked_ids = set()
         muted_ids = set()
-        if viewer:
-            saved_ids = {s["post_id"] for s in self._get("saves", {"user_id": f"eq.{viewer}", "post_id": f"in.({','.join(map(str, post_ids))})", "select": "post_id"})} if post_ids else set()
-            blocked_ids = {b["blocked_id"] for b in self._get("blocks", {"blocker_id": f"eq.{viewer}", "blocked_id": f"in.({','.join(map(str, author_ids))})", "select": "blocked_id"})} if author_ids else set()
-            muted_ids = {m["muted_id"] for m in self._get("mutes", {"muter_id": f"eq.{viewer}", "muted_id": f"in.({','.join(map(str, author_ids))})", "select": "muted_id"})} if author_ids else set()
+        if viewer and post_ids:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_saved = pool.submit(self._get, "saves", {"user_id": f"eq.{viewer}", "post_id": f"in.({','.join(map(str, post_ids))})", "select": "post_id"})
+                f_blocked = pool.submit(self._get, "blocks", {"blocker_id": f"eq.{viewer}", "blocked_id": f"in.({','.join(map(str, author_ids))})", "select": "blocked_id"}) if author_ids else None
+                f_muted = pool.submit(self._get, "mutes", {"muter_id": f"eq.{viewer}", "muted_id": f"in.({','.join(map(str, author_ids))})", "select": "muted_id"}) if author_ids else None
+                saved_ids = {s["post_id"] for s in (f_saved.result() or [])}
+                blocked_ids = {b["blocked_id"] for b in (f_blocked.result() or [])} if f_blocked is not None else set()
+                muted_ids = {m["muted_id"] for m in (f_muted.result() or [])} if f_muted is not None else set()
         for row in rows:
             author = by_author.get(row["author_id"], {})
             row.update({
@@ -909,21 +937,36 @@ def get_user_row(conn: sqlite3.Connection, user_id: int) -> sqlite3.Row:
     return row
 
 
+_SESSION_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_SESSION_CACHE_TTL = 60.0
+
+
 def current_user(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Sign in to continue.")
     token = authorization.split(" ", 1)[1].strip()
+    th = token_hash(token)
+    now = time.time()
+    cached = _SESSION_CACHE.get(th)
+    if cached is not None and (now - cached[0]) < _SESSION_CACHE_TTL:
+        user = cached[1]
+        if USE_REST:
+            set_viewer(user["id"])
+        return user
     with db() as conn:
         row = conn.execute(
             """SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
                WHERE s.token_hash=? AND s.expires_at>? AND u.is_banned=0""",
-            (token_hash(token), now_iso()),
+            (th, now_iso()),
         ).fetchone()
         if not row:
+            _SESSION_CACHE.pop(th, None)
             raise HTTPException(status_code=401, detail="Session expired. Please sign in again.")
         if USE_REST:
             set_viewer(row["id"])
-        return user_public(row)
+        user = user_public(row)
+        _SESSION_CACHE[th] = (now, user)
+        return user
 
 
 def require_admin(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
@@ -1086,6 +1129,7 @@ def login(payload: LoginIn, request: Request) -> dict[str, Any]:
 def logout(authorization: str | None = Header(default=None)) -> dict[str, bool]:
     if authorization and authorization.lower().startswith("bearer "):
         token = authorization.split(" ", 1)[1].strip()
+        _SESSION_CACHE.pop(token_hash(token), None)
         with db() as conn:
             conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash(token),))
     return {"ok": True}
